@@ -38,7 +38,7 @@ jobs:
 
       - name: Run full Python + C11 FFI + Pipeline + Headless PyQt6 GUI test suite
         run: |
-          xvfb-run -a python -m unittest discover -s tests -v
+          QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v
 
       - name: Run CLI self-audit & 5-preset Proof-Carrying Pipeline verification
         run: |
