@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+native/omni-core/libaegis_omni.so
+native/omni-core/test_omni_core
+native/omni-core/test_omni_core_asan
+.pytest_cache/

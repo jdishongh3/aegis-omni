@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis-omni"
+version = "1.0.0"
+description = "AEGIS-OMNI: Unified Proof-Carrying Enterprise AI Security Operating Console integrating all 24 @jdishongh3 repositories across 6 defense planes and 10 languages."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Jacob William Dishongh" }]
+dependencies = ["PyQt6>=6.5"]
+
+[project.scripts]
+aegis-omni = "aegis_omni.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aegis_omni*"]

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system compilers & Qt/Xvfb headless deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y gcc clang xvfb libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyQt6
+        run: python -m pip install --upgrade pip && pip install PyQt6
+
+      - name: Build & verify C11 native kernel (GCC Release, GCC ASan+UBSan, Clang ASan+UBSan)
+        run: |
+          make -C native/omni-core test
+          make -C native/omni-core asan
+          make -C native/omni-core CC=clang asan
+          ldd native/omni-core/libaegis_omni.so
+          ! ldd native/omni-core/libaegis_omni.so | grep -E "libcrypto|libssl|libstdc"
+
+      - name: Run full Python + C11 FFI + Pipeline + Headless PyQt6 GUI test suite
+        run: |
+          xvfb-run -a python -m unittest discover -s tests -v
+
+      - name: Run CLI self-audit & 5-preset Proof-Carrying Pipeline verification
+        run: |
+          ./bin/aegis-omni self-audit
+          ./bin/aegis-omni pipeline --scenario all --fast

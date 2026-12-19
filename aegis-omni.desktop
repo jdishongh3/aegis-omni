@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AEGIS-OMNI Enterprise AI Security Console
+Comment=Unified 6-Plane, 24-Repository Proof-Carrying Enterprise AI Security Workstation
+Exec=aegis-omni gui
+Terminal=false
+Categories=Security;System;Development;
+Keywords=AI;Security;Post-Quantum;MPC;FHE;Lean4;zk-STARK;Zero-Trust;
