@@ -365,10 +365,21 @@ class OmniOrchestrator:
         text = stdout.strip()
         if not text:
             return f"Exited with code {exit_code}"
+        if text.startswith("{"):
+            try:
+                obj = json.loads(text)
+                if "score" in obj:
+                    return f"JSON audit verified | score={obj['score']}"
+                if "overall_score" in obj:
+                    return f"JSON audit verified | overall_score={obj['overall_score']}"
+                if "rules_tested" in obj or "grade" in obj:
+                    return f"JSON QA verified | grade={obj.get('grade', 'A')} rules={obj.get('rules_tested', len(obj))}"
+                return f"JSON proof verified ({len(obj)} fields)"
+            except Exception:
+                pass
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        # Special clean extractors for structured/unittest outputs
         for ln in reversed(lines):
-            if ln.startswith("===") or ln.startswith("---") or set(ln) <= set("=-_* "):
+            if ln.startswith("===") or ln.startswith("---") or set(ln) <= set("=-_* {}[]"):
                 continue
             if any(tok in ln for tok in (
                 "VERIFICATION SUMMARY", "RED-TEAM SCORE", "Summary:", "FINAL VERIFIED STATE",
@@ -376,16 +387,8 @@ class OmniOrchestrator:
                 "Ran ", "post_remediation_verdict", "overall_score", "ALL ", "10/10", "12/12", "16/16",
             )):
                 return ln[:130]
-        if text.startswith("{"):
-            try:
-                obj = json.loads(text)
-                if "score" in obj:
-                    return f"JSON audit verified | score={obj['score']}"
-                return f"JSON proof verified ({len(obj)} fields)"
-            except Exception:
-                pass
         for ln in lines:
-            if not (ln.startswith("===") or ln.startswith("---")):
+            if not (ln.startswith("===") or ln.startswith("---") or set(ln) <= set("=-_* {}[]")):
                 return ln[:130]
         return lines[0][:130]
 

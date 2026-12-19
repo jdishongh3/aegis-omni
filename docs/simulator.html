@@ -114,7 +114,7 @@ input[type="range"]{width:100%;accent-color:#38bdf8}
           <option value="clean">1. Clean Authorized $45,000 Enterprise Settlement (All 6 Planes PASS)</option>
           <option value="unicode">2. Indirect Prompt Injection + Invisible U+E0000 Unicode Tag Smuggling</option>
           <option value="rogue">3. Rogue $250,000 Tainted Wire + Missing HITL + SAP SOX SoD (XK02+F110PAY)</option>
-          <option value="byzantine">4. Byzantine HSM Custodian Forging 3-of-5 ML-DSA-65 Share (Auto-Expel &amp; Failover)</option>
+          <option value="byzantine">4. Byzantine Custodian Forging 3-of-5 ML-DSA-65 Share (Auto-Failover)</option>
           <option value="jvm">5. JVM 0xACED Deserialization Gadget + MCP Rug-Pull Attack</option>
         </select>
         <button class="btn" id="btnRunPipe">Execute 6-Plane Vertical Pipeline</button>
@@ -491,6 +491,7 @@ input[type="range"]{width:100%;accent-color:#38bdf8}
     document.getElementById('merkleTag').textContent = 'TAMPER DETECTED';
   });
 
+  document.getElementById('presetSel').value = 'unicode';
   loadPreset('unicode');
   renderRepos();
   renderMosca();
