@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import webbrowser
@@ -99,8 +100,14 @@ class QuickPaletteDialog(QtWidgets.QDialog):
             self._items.append((f"Repo [L{r.layer:02d} • {r.language}] {r.name} — {r.tagline[:52]}", "repo", r.name))
 
         self.inp.textChanged.connect(self._filter)
+        self.inp.returnPressed.connect(self._accept_current)
         self.lst.itemActivated.connect(self._accept_item)
         self._filter("")
+
+    def _accept_current(self) -> None:
+        cur = self.lst.currentItem()
+        if cur is not None:
+            self._accept_item(cur)
 
     def _filter(self, txt: str) -> None:
         q = txt.strip().lower()
@@ -128,6 +135,8 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
         self.pipeline = ProofCarryingPipeline(self.orch, self.core)
         self.pool = QtCore.QThreadPool.globalInstance()
         self._active_workers: list[_TaskRunnable] = []
+        self._sweep_running: bool = False
+        self._host_audit = self.core.host_audit()
         self._last_verdict: PipelineVerdict | None = None
         self._selected_repo: str = "cerberus-pq"
         self._nav_btns: list[QtWidgets.QPushButton] = []
@@ -517,7 +526,15 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
         )
         self.btn_run_pipe.setEnabled(False)
         self.lbl_pipe_banner.setText("Executing live 6-plane vertical pipeline across compiled engines + OpenSSL 3.6.5 ML-DSA-65...")
-        self._launch_task(self.pipeline.execute, prop, on_done=self._on_pipeline_done)
+        self._launch_task(
+            self.pipeline.execute,
+            prop,
+            on_done=self._on_pipeline_done,
+            on_error=lambda err: (
+                self.btn_run_pipe.setEnabled(True),
+                self.lbl_pipe_banner.setText(f"PIPELINE ERROR: {err}"),
+            ),
+        )
 
     def _execute_pipeline_preset(self, preset_key: str, deep: bool = False) -> None:
         p = PRESETS[preset_key]
@@ -685,9 +702,10 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
                 continue
             filtered.append(r)
 
+        snap = self.orch.results_snapshot()
         self.tbl_repos.setRowCount(len(filtered))
         for row, r in enumerate(filtered):
-            res = self.orch.results.get(r.name)
+            res = snap.get(r.name)
             st = res.status if res else self.orch.probe_status(r)
             ms = f"{res.elapsed_ms:.1f} ms" if res else "—"
             pf = res.proof_hex[:14] if res else "—"
@@ -717,7 +735,7 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
     def _update_repo_inspector(self) -> None:
         r = REPO_BY_NAME[self._selected_repo]
         rp, bp = self.orch.resolve_executable(r)
-        res = self.orch.results.get(r.name)
+        res = self.orch.results_snapshot().get(r.name)
         self.lbl_repo_name.setText(f"jdishongh3/{r.name}  [Layer {r.layer} • {r.language}]")
         self.lbl_repo_meta.setText(
             f"<b>Plane {PLANE_BY_ID[r.plane].roman}:</b> {PLANE_BY_ID[r.plane].short_name}<br>"
@@ -745,7 +763,15 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
         name = self._selected_repo
         self.btn_repo_run.setEnabled(False)
         self.txt_repo_out.setPlainText(f"Running live verification for {name}...")
-        self._launch_task(self.orch.run_repo, name, on_done=self._on_single_repo_done)
+        self._launch_task(
+            self.orch.run_repo,
+            name,
+            on_done=self._on_single_repo_done,
+            on_error=lambda err: (
+                self.btn_repo_run.setEnabled(True),
+                self.txt_repo_out.setPlainText(f"Verification error for {name}: {err}"),
+            ),
+        )
 
     def _build_selected_repo(self) -> None:
         spec = REPO_BY_NAME[self._selected_repo]
@@ -762,16 +788,30 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
             self._log_feed(f"[BUILD] {spec.name}: {msg}")
             self._refresh_all_views()
 
-        self._launch_task(_do, on_done=_done)
+        self._launch_task(
+            _do,
+            on_done=_done,
+            on_error=lambda err: (
+                self.btn_repo_build.setEnabled(True),
+                self.txt_repo_out.setPlainText(f"Build error for {spec.name}: {err}"),
+            ),
+        )
 
     def _launch_selected_subgui(self) -> None:
         spec = REPO_BY_NAME[self._selected_repo]
         rp = self.orch.locate(spec)
         if not rp or not spec.gui_command:
             return
-        cmd = [str(rp / spec.gui_command[0]), *spec.gui_command[1:]]
-        subprocess.Popen(cmd, cwd=str(rp))
-        self._log_feed(f"[GUI] Launched native desktop workstation: {' '.join(cmd)}")
+        exe = rp / spec.gui_command[0]
+        if not exe.is_file():
+            self._log_feed(f"[GUI] Sub-GUI executable not found: {exe}")
+            return
+        cmd = [str(exe), *spec.gui_command[1:]]
+        try:
+            subprocess.Popen(cmd, cwd=str(rp))
+            self._log_feed(f"[GUI] Launched native desktop workstation: {' '.join(cmd)}")
+        except OSError as exc:
+            self._log_feed(f"[GUI] Failed to launch {exe}: {exc}")
 
     def _on_single_repo_done(self, res: RepoRunResult) -> None:
         self.btn_repo_run.setEnabled(True)
@@ -887,11 +927,18 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
                 return f"cerberus-pq unavailable: {msg}"
             with tempfile.TemporaryDirectory(prefix="omni_tca_") as td:
                 p1 = subprocess.run([str(bp), "mint-threshold-ca", "--out", td], capture_output=True, text=True, timeout=30)
+                if p1.returncode != 0:
+                    self.orch.ledger.append("cerberus-pq:threshold-ca", 4, "FAILED", f"mint-threshold-ca exited {p1.returncode}")
+                    return f"mint-threshold-ca failed (exit={p1.returncode}):\n{p1.stdout.strip()}\n{p1.stderr.strip()}"
+                if not shutil.which("openssl"):
+                    self.orch.ledger.append("cerberus-pq:threshold-ca", 4, "FAILED", "openssl binary not found")
+                    return f"{p1.stdout.strip()}\n\nERROR: openssl executable not found on PATH."
                 p2 = subprocess.run(
                     ["openssl", "verify", "-CAfile", f"{td}/threshold_ca.pem", f"{td}/threshold_leaf.pem"],
                     capture_output=True, text=True, timeout=15,
                 )
-                self.orch.ledger.append("cerberus-pq:threshold-ca", 4, "PASSED" if p2.returncode == 0 else "FAILED", p2.stdout.strip())
+                ok_verify = (p2.returncode == 0) and ("OK" in p2.stdout)
+                self.orch.ledger.append("cerberus-pq:threshold-ca", 4, "PASSED" if ok_verify else "FAILED", p2.stdout.strip())
                 return f"{p1.stdout.strip()}\n\n$ openssl verify -CAfile threshold_ca.pem threshold_leaf.pem\n{p2.stdout.strip()} {p2.stderr.strip()}"
         self._launch_task(_do, on_done=lambda txt: (self.txt_pq_out.setPlainText(txt), self._refresh_all_views()))
 
@@ -1125,6 +1172,10 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
     # Full 24-Repo Sweep, Exporters & Global Refresh
     # =========================================================================
     def start_full_sweep(self) -> None:
+        if self._sweep_running:
+            self._log_feed("[SWEEP] Live 24-repo sweep already in progress.")
+            return
+        self._sweep_running = True
         self.prog_bar.setRange(0, len(REPOS))
         self.prog_bar.setValue(0)
         self.prog_bar.setFormat("Verifying %v / 24...")
@@ -1135,6 +1186,7 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
             pass_progress=True,
             on_progress=self._on_sweep_progress,
             on_done=self._on_sweep_done,
+            on_error=self._on_sweep_error,
         )
 
     def _on_sweep_progress(self, res: RepoRunResult, done: int, total: int) -> None:
@@ -1144,11 +1196,17 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
         self._refresh_all_views()
 
     def _on_sweep_done(self, results: list[RepoRunResult]) -> None:
+        self._sweep_running = False
         passed = sum(1 for r in results if r.passed)
         self.prog_bar.setValue(len(results))
         self.prog_bar.setFormat(f"Complete ({passed}/{len(results)} PASS)")
         self._log_feed(f"[SWEEP COMPLETE] {passed}/{len(results)} repositories verified live | Merkle Root={self.orch.ledger.root_hex[:24]}...")
         self._refresh_all_views()
+
+    def _on_sweep_error(self, err: str) -> None:
+        self._sweep_running = False
+        self.prog_bar.setFormat("Sweep Error")
+        self._log_feed(f"[SWEEP ERROR] {err}")
 
     def _export_dossier_dialog(self) -> None:
         out_dir = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Export Directory for AEGIS-OMNI Cryptographic Dossier", str(Path.home()))
@@ -1186,6 +1244,7 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
         pass_progress: bool = False,
         on_progress: Callable | None = None,
         on_done: Callable | None = None,
+        on_error: Callable[[str], None] | None = None,
         **kwargs,
     ) -> None:
         worker = _TaskRunnable(fn, *args, pass_progress=pass_progress, **kwargs)
@@ -1195,24 +1254,31 @@ class AegisOmniWindow(QtWidgets.QMainWindow):
             if worker in self._active_workers:
                 self._active_workers.remove(worker)
 
+        def _handle_error(err: str) -> None:
+            _cleanup()
+            self._log_feed(f"[ERROR] {err}")
+            if on_error:
+                on_error(err)
+
         if on_progress:
             worker.signals.progress.connect(on_progress)
         if on_done:
             worker.signals.finished.connect(lambda res: (_cleanup(), on_done(res)))
         else:
             worker.signals.finished.connect(lambda _res: _cleanup())
-        worker.signals.error.connect(lambda err: (_cleanup(), self._log_feed(f"[ERROR] {err}")))
+        worker.signals.error.connect(_handle_error)
         self.pool.start(worker)
 
     def _log_feed(self, msg: str) -> None:
         self.txt_feed.appendPlainText(msg)
 
     def _refresh_all_views(self) -> None:
-        statuses = {r.name: (self.orch.results[r.name].status if r.name in self.orch.results else self.orch.probe_status(r)) for r in REPOS}
+        snap = self.orch.results_snapshot()
+        statuses = {r.name: (snap[r.name].status if r.name in snap else self.orch.probe_status(r)) for r in REPOS}
         passed = sum(1 for v in statuses.values() if v == "PASSED")
         ready = sum(1 for v in statuses.values() if v in ("PASSED", "READY", "BUILDABLE"))
-        score, grade = self.orch.composite_score()
-        ha = self.core.host_audit()
+        score, grade = self.orch.composite_score(host_audit=self._host_audit)
+        ha = self._host_audit
 
         self.kpi_engines.set_data(f"{passed} / {len(REPOS)}", f"{ready}/24 discovered locally", "#34d399" if passed == len(REPOS) else "#38bdf8")
         self.kpi_score.set_data(f"{score} / 100", f"Grade {grade} • 6 Defense Planes", "#34d399" if score >= 90 else "#38bdf8")

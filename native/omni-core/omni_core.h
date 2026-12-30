@@ -25,7 +25,7 @@ typedef struct {
     int allowed;
     int eff_taint;
     uint64_t new_spend;
-    int violation_code; /* 0=OK, 1=AIRLOCK, 2=CAP_EXCEEDED, 3=TIER3_NO_HITL, 4=TAINT_ESCALATION, 5=CAP_ATTENUATION */
+    int violation_code; /* 0=OK, 1=AIRLOCK, 2=CAP_EXCEEDED, 3=TIER3_NO_HITL, 4=TAINT_ESCALATION, 5=CAP_ATTENUATION, 6=INVALID_TIER */
     char reason[256];
     char proof_hex[65];
 } omni_policy_result_t;

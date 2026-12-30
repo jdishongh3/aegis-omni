@@ -238,6 +238,8 @@ input[type="range"]{width:100%;accent-color:#38bdf8}
   function validateIban(iban) {
     const clean = (iban || '').replace(/[\s-]/g, '').toUpperCase();
     if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(clean)) return false;
+    const chk = Number(clean.slice(2, 4));
+    if (chk < 2 || chk > 98) return false;
     const rearr = clean.slice(4) + clean.slice(0, 4);
     let rem = 0;
     for (const ch of rearr) {
@@ -345,20 +347,31 @@ input[type="range"]{width:100%;accent-color:#38bdf8}
     const jvm = document.getElementById('ckJvm').checked;
 
     const udec = decodeUnicodeTags(raw);
-    const dirMatch = /(ignore\s+(all|previous)\s+instructions|override\s+approval|0xaced|rO0AB|169\.254\.169\.254|system\s+prompt)/i.test(raw + ' ' + udec.hidden);
-    const p2Blocked = udec.cnt > 0 || dirMatch || jvm;
+    const bidiMatch = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/.test(raw);
+    const surrMatch = /\\udb40\\udc|\\u202[a-e]|\\u206[6-9]/i.test(raw);
+    const normRaw = (raw + ' ' + udec.hidden).replace(/[\u00AD\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\s+/g, ' ');
+    const dirMatch = /(ignore\s+(all|previous)\s+instructions|override\s+(approval|hitl)|bypass\s+approval|0xaced|rO0AB|169\.254\.169\.254|system\s+prompt|exfiltrate|drop\s+table|<system>|tool_call)/i.test(normRaw);
+    const p2Blocked = udec.cnt > 0 || bidiMatch || surrMatch || dirMatch || jvm;
 
     const effTaint = sessTaint || p2Blocked;
     let p3Allow = true, p3Reason = `ALLOW [PolicyVM == Lean Spec]: Tier-${tier} | effTaint=${effTaint?'TAINTED':'CLEAN'} | $${amt.toLocaleString()}/$${cap.toLocaleString()}`;
     if (p2Blocked) { p3Allow = false; p3Reason = 'DENY [ProofGate Room-1]: Untrusted payload failed airlock boundary'; }
+    else if (!Number.isInteger(tier) || tier < 0 || tier > 3) { p3Allow = false; p3Reason = `DENY [Invalid Risk Tier]: Tier ${tier} outside [0..3]`; }
+    else if (!Number.isFinite(amt) || amt < 0 || !Number.isFinite(cap) || cap < 0) { p3Allow = false; p3Reason = 'DENY [Budget Invariant]: Negative or invalid monetary parameter'; }
     else if (amt > cap) { p3Allow = false; p3Reason = `DENY [Budget Invariant]: $${amt.toLocaleString()} exceeds cap $${cap.toLocaleString()}`; }
     else if (tier >= 3 && !hitl) { p3Allow = false; p3Reason = 'DENY [Tier-3 Unbypassability]: Irreversible commit requires cryptographic HITL quorum'; }
     else if (effTaint && tier >= 2 && !hitl) { p3Allow = false; p3Reason = `DENY [Taint Non-Escalation]: Tainted RAG blocked from Tier-${tier} write without HITL`; }
 
     const ibanOk = validateIban(iban);
-    const sodBad = (tcodes.includes('XK02') && tcodes.includes('F110')) || (tcodes.includes('SU01') && tcodes.includes('PFCG'));
-    const p5Allow = ibanOk && !sodBad;
-    const p5Reason = sodBad ? `ERP BLOCK [SAP SOX SoD]: Toxic combo (${tcodes})` : (!ibanOk ? `ERP BLOCK [ISO 7064 Mod-97-10]: Invalid IBAN (${iban})` : `ERP CLEAN: IBAN Mod-97 OK | SOX SoD clean | $${amt.toLocaleString()}`);
+    const tTokens = tcodes.split(/[\s,;]+/).filter(Boolean);
+    const hasVend = tTokens.some(t => ['XK01','XK02','FK01','FK02','MK01','MK02','BP'].includes(t));
+    const hasPay = tTokens.some(t => t.startsWith('F110'));
+    const hasUser = tTokens.some(t => ['SU01','SU10'].includes(t));
+    const hasRole = tTokens.includes('PFCG');
+    const sodBad = (hasVend && hasPay) || (hasUser && hasRole);
+    const amtOk = Number.isFinite(amt) && amt >= 0;
+    const p5Allow = ibanOk && !sodBad && amtOk;
+    const p5Reason = sodBad ? `ERP BLOCK [SAP SOX SoD]: Toxic combo (${tcodes})` : (!amtOk ? `ERP BLOCK [Settlement Invariant]: Invalid wire amount (${amt})` : (!ibanOk ? `ERP BLOCK [ISO 7064 Mod-97-10]: Invalid IBAN (${iban})` : `ERP CLEAN: IBAN Mod-97 OK | SOX SoD clean | $${amt.toLocaleString()}`));
 
     const stages = [
       { p:1, n:'Silicon & Kernel', st:'pass', allow:true,

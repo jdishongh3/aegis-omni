@@ -14,6 +14,7 @@ from aegis_omni.exporters import (
     export_html_dossier,
     export_sarif,
     export_signed_receipt,
+    verify_receipt_file,
 )
 from aegis_omni.ffi import get_core
 from aegis_omni.orchestrator import OmniOrchestrator
@@ -43,6 +44,9 @@ def main(argv: list[str] | None = None) -> int:
     p_rep = sub.add_parser("run-repo", help="Build (if needed) and verify a single @jdishongh3 repository")
     p_rep.add_argument("name", choices=[r.name for r in REPOS])
 
+    p_vr = sub.add_parser("verify-receipt", help="Offline verify an exported Proof-Carrying JSON receipt's SHA3-256 & Merkle chain")
+    p_vr.add_argument("path", type=str, help="Path to exported aegis_omni_receipt.json")
+
     args = parser.parse_args(argv)
     cmd = args.cmd or "gui"
 
@@ -51,13 +55,32 @@ def main(argv: list[str] | None = None) -> int:
         return launch_gui()
 
     core = get_core()
+    if cmd == "verify-receipt":
+        ok_vr, msg_vr = verify_receipt_file(Path(args.path), core=core)
+        print(msg_vr)
+        return 0 if ok_vr else 1
+
     if cmd == "self-audit":
         ha = core.host_audit()
+        kat_sha3 = core.sha3_256_hex(b"abc") == "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        kat_sha256 = core.sha256(b"abc").hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        kat_hmac = (
+            core.hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?")
+            == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        )
+        kats_ok = kat_sha3 and kat_sha256 and kat_hmac
         orch = OmniOrchestrator(core=core)
         orch.ledger.append("self-audit", 1, "PASSED", ha.summary)
+        ok_int, msg_int = orch.ledger.verify_integrity()
         ok_t, msg_t = orch.ledger.tamper_self_test()
-        print(f"{core.version}\n{ha.summary}\n{msg_t}")
-        return 0 if (ha.score == 100 and ok_t) else 1
+        print(
+            f"{core.version}\n"
+            f"{ha.summary}\n"
+            f"CRYPTO KATs: SHA3-256={kat_sha3} SHA-256={kat_sha256} HMAC-SHA256={kat_hmac}\n"
+            f"{msg_int}\n"
+            f"{msg_t}"
+        )
+        return 0 if (ha.score == 100 and kats_ok and ok_int and ok_t) else 1
 
     orch = OmniOrchestrator(core=core)
 
@@ -85,8 +108,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if cmd == "sweep":
-        results = orch.run_full_sweep(max_workers=args.workers)
+        workers = max(1, min(int(args.workers), len(REPOS)))
+        results = orch.run_full_sweep(max_workers=workers)
         passed = sum(1 for r in results if r.passed)
+        failed = sum(1 for r in results if r.status == "FAILED")
         score, grade = orch.composite_score()
         print(f"\nAEGIS-OMNI FULL SWEEP: {passed}/{len(results)} PASSED | Score={score}/100 ({grade}) | Merkle={orch.ledger.root_hex[:24]}...")
         for r in results:
@@ -100,7 +125,7 @@ def main(argv: list[str] | None = None) -> int:
             export_sarif(orch, d / "aegis_omni.sarif.json", lv)
             export_cyclonedx_cbom(orch, d / "aegis_omni_cbom.cdx.json")
             print(f"Exported dossier artifacts to {d}")
-        return 0
+        return 1 if failed > 0 else 0
 
     return 0
 

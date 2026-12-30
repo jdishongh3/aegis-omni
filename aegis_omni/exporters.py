@@ -2,15 +2,35 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import json
+import os
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from aegis_omni import __version__
 from aegis_omni.catalog import PLANE_BY_ID, PLANES, REPOS
-from aegis_omni.orchestrator import OmniOrchestrator, RepoRunResult
+from aegis_omni.ffi import OmniCoreFFI, get_core
+from aegis_omni.orchestrator import MerkleAuditLedger, OmniOrchestrator, RepoRunResult
 from aegis_omni.pipeline import PipelineVerdict
+
+
+def _atomic_write_text(out_path: Path, text: str) -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return out_path
 
 
 def export_signed_receipt(
@@ -21,6 +41,7 @@ def export_signed_receipt(
     ha = orch.core.host_audit()
     score, grade = orch.composite_score()
     intact, verify_msg = orch.ledger.verify_integrity()
+    snap = orch.results_snapshot()
     payload = {
         "schema": "aegis-omni/proof-carrying-receipt/v1",
         "version": __version__,
@@ -44,7 +65,7 @@ def export_signed_receipt(
             "entries": [e.__dict__ for e in orch.ledger.entries],
         },
         "repositories": [
-            orch.results[r.name].to_dict() if r.name in orch.results else {
+            snap[r.name].to_dict() if r.name in snap else {
                 "repo": r.name, "layer": r.layer, "plane": r.plane,
                 "language": r.language, "status": orch.probe_status(r),
             }
@@ -52,29 +73,115 @@ def export_signed_receipt(
         ],
         "latest_pipeline_verdict": last_verdict.to_dict() if last_verdict else None,
     }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    return out_path
+    canon_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["receipt_integrity"] = {
+        "algorithm": "SHA3-256",
+        "canonical_digest_hex": orch.core.sha3_256_hex(canon_bytes),
+    }
+    return _atomic_write_text(out_path, json.dumps(payload, indent=2))
+
+
+def verify_receipt_file(receipt_path: Path, core: OmniCoreFFI | None = None) -> tuple[bool, str]:
+    """Independently verify a Proof-Carrying JSON receipt's canonical SHA3-256 seal and RFC 6962 Merkle ledger."""
+    c = core or get_core()
+    try:
+        raw = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, f"RECEIPT VERIFICATION FAILED: unable to parse JSON ({exc})"
+    if not isinstance(raw, dict):
+        return False, "RECEIPT VERIFICATION FAILED: top-level JSON must be an object"
+
+    integrity = raw.get("receipt_integrity")
+    if not isinstance(integrity, dict) or integrity.get("algorithm") != "SHA3-256":
+        return False, "RECEIPT VERIFICATION FAILED: missing or unsupported receipt_integrity block"
+    digest_hex = integrity.get("canonical_digest_hex", "")
+    if not isinstance(digest_hex, str) or len(digest_hex) != 64:
+        return False, "RECEIPT VERIFICATION FAILED: malformed canonical_digest_hex"
+    try:
+        expected_digest = bytes.fromhex(digest_hex)
+    except ValueError:
+        return False, "RECEIPT VERIFICATION FAILED: non-hex canonical_digest_hex"
+
+    body = {k: v for k, v in raw.items() if k != "receipt_integrity"}
+    canon_bytes = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    actual_digest = c.sha3_256(canon_bytes)
+    if not c.ct_equal(actual_digest, expected_digest):
+        return False, (
+            f"RECEIPT VERIFICATION FAILED: canonical SHA3-256 mismatch "
+            f"(expected={digest_hex[:16]}... actual={actual_digest.hex()[:16]}...)"
+        )
+
+    ledger = raw.get("merkle_ledger")
+    if not isinstance(ledger, dict):
+        return False, "RECEIPT VERIFICATION FAILED: missing merkle_ledger block"
+    entries = ledger.get("entries")
+    root_hex = ledger.get("root_hex", "")
+    if not isinstance(entries, list) or not isinstance(root_hex, str) or len(root_hex) != 64:
+        return False, "RECEIPT VERIFICATION FAILED: malformed merkle_ledger entries or root_hex"
+    if ledger.get("entry_count") != len(entries):
+        return False, "RECEIPT VERIFICATION FAILED: merkle_ledger entry_count mismatch"
+    try:
+        expected_root = bytes.fromhex(root_hex)
+    except ValueError:
+        return False, "RECEIPT VERIFICATION FAILED: non-hex merkle_ledger root_hex"
+
+    leaves: list[bytes] = []
+    for idx, ent in enumerate(entries, start=1):
+        if not isinstance(ent, dict) or ent.get("seq") != idx:
+            return False, f"RECEIPT VERIFICATION FAILED: entry #{idx} sequence discontinuity"
+        try:
+            canon = MerkleAuditLedger._canonical_leaf_bytes(
+                int(ent["seq"]),
+                str(ent["timestamp"]),
+                str(ent["source"]),
+                int(ent["plane"]),
+                str(ent["verdict"]),
+                str(ent["summary"]),
+                str(ent.get("proof_hex", "")),
+            )
+            recorded_leaf = bytes.fromhex(str(ent["leaf_hex"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            return False, f"RECEIPT VERIFICATION FAILED: entry #{idx} malformed ({exc})"
+        recomputed = c.sha3_256(canon)
+        if not c.ct_equal(recomputed, recorded_leaf):
+            return False, f"RECEIPT VERIFICATION FAILED: entry #{idx} leaf hash mismatch"
+        leaves.append(recomputed)
+
+    if not c.merkle_verify(leaves, expected_root):
+        return False, f"RECEIPT VERIFICATION FAILED: RFC 6962 Merkle root mismatch ({len(leaves)} leaves)"
+    return True, f"RECEIPT VERIFIED INTACT: SHA3-256={digest_hex[:16]}... | Merkle={root_hex[:16]}... ({len(leaves)} leaves)"
 
 
 def export_sarif(orch: OmniOrchestrator, out_path: Path, last_verdict: PipelineVerdict | None = None) -> Path:
     results = []
-    for r in orch.results.values():
+    rules_by_id: dict[str, dict] = {}
+    snap = orch.results_snapshot()
+    for r in snap.values():
         if not r.passed and r.status == "FAILED":
+            rule_id = f"AEGIS-OMNI-P{r.plane}-{r.repo}"
+            rules_by_id[rule_id] = {
+                "id": rule_id,
+                "shortDescription": {"text": f"Plane {PLANE_BY_ID[r.plane].roman} repository verification failure ({r.repo})"},
+            }
             results.append({
-                "ruleId": f"AEGIS-OMNI-P{r.plane}-{r.repo}",
+                "ruleId": rule_id,
                 "level": "error",
                 "message": {"text": f"{r.repo}: {r.summary}"},
-                "locations": [{"physicalLocation": {"artifactLocation": {"uri": r.repo_path or r.repo}}}],
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": f"repos/{r.repo}"}}}],
             })
     if last_verdict and not last_verdict.allowed:
         for st in last_verdict.stages:
             if not st.allowed:
+                rule_id = f"PCTP-PLANE-{st.plane}"
+                rules_by_id[rule_id] = {
+                    "id": rule_id,
+                    "shortDescription": {"text": f"PCTP Plane {st.roman} ({st.name}) vertical defense block"},
+                }
                 results.append({
-                    "ruleId": f"PCTP-PLANE-{st.plane}",
+                    "ruleId": rule_id,
                     "level": "error",
                     "message": {"text": f"Plane {st.roman} ({st.name}) blocked action '{last_verdict.scenario_id}': {st.headline}"},
-                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": f"pipeline://{last_verdict.scenario_id}"}}}],
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": f"pipeline/{last_verdict.scenario_id}"}}}],
                 })
     sarif = {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -85,21 +192,22 @@ def export_sarif(orch: OmniOrchestrator, out_path: Path, last_verdict: PipelineV
                     "name": "AEGIS-OMNI",
                     "version": __version__,
                     "informationUri": "https://github.com/jdishongh3/aegis-omni",
+                    "rules": list(rules_by_id.values()),
                 }
             },
             "results": results,
         }],
     }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(sarif, indent=2), encoding="utf-8")
-    return out_path
+    return _atomic_write_text(out_path, json.dumps(sarif, indent=2))
 
 
 def export_cyclonedx_cbom(orch: OmniOrchestrator, out_path: Path) -> Path:
+    snap = orch.results_snapshot()
     components = []
     for r in REPOS:
-        st = orch.results[r.name].status if r.name in orch.results else orch.probe_status(r)
+        st = snap[r.name].status if r.name in snap else orch.probe_status(r)
         components.append({
+            "bom-ref": f"pkg:github/jdishongh3/{r.name}@1.0.0",
             "type": "library" if r.plane in (1, 2, 3, 4) else "application",
             "name": f"jdishongh3/{r.name}",
             "version": "1.0.0",
@@ -115,10 +223,12 @@ def export_cyclonedx_cbom(orch: OmniOrchestrator, out_path: Path) -> Path:
     cbom = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
         "version": 1,
         "metadata": {
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "component": {
+                "bom-ref": f"pkg:github/jdishongh3/aegis-omni@{__version__}",
                 "type": "application",
                 "name": "aegis-omni",
                 "version": __version__,
@@ -127,9 +237,7 @@ def export_cyclonedx_cbom(orch: OmniOrchestrator, out_path: Path) -> Path:
         },
         "components": components,
     }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(cbom, indent=2), encoding="utf-8")
-    return out_path
+    return _atomic_write_text(out_path, json.dumps(cbom, indent=2))
 
 
 def export_html_dossier(
@@ -139,7 +247,8 @@ def export_html_dossier(
 ) -> Path:
     ha = orch.core.host_audit()
     score, grade = orch.composite_score()
-    passed_cnt = sum(1 for r in orch.results.values() if r.passed)
+    snap = orch.results_snapshot()
+    passed_cnt = sum(1 for r in snap.values() if r.passed)
     total_cnt = len(REPOS)
     root_hex = orch.ledger.root_hex
 
@@ -147,7 +256,7 @@ def export_html_dossier(
     svg_bars = []
     for idx, p in enumerate(PLANES):
         p_repos = [r for r in REPOS if r.plane == p.plane_id]
-        p_pass = sum(1 for r in p_repos if r.name in orch.results and orch.results[r.name].passed)
+        p_pass = sum(1 for r in p_repos if r.name in snap and snap[r.name].passed)
         y = 18 + idx * 34
         pct = (p_pass / len(p_repos)) if p_repos else 0.0
         w = max(8, int(pct * 380))
@@ -161,7 +270,7 @@ def export_html_dossier(
 
     rows_html = []
     for r in REPOS:
-        res: RepoRunResult | None = orch.results.get(r.name)
+        res: RepoRunResult | None = snap.get(r.name)
         st = res.status if res else orch.probe_status(r)
         ms = f"{res.elapsed_ms:.1f} ms" if res else "—"
         sm = html.escape(res.summary if res else r.tagline)
@@ -169,7 +278,7 @@ def export_html_dossier(
         cls = "ok" if st == "PASSED" else ("bad" if st == "FAILED" else "warn")
         rows_html.append(
             f"<tr><td><code>L{r.layer:02d}</code></td>"
-            f"<td><a href='{r.repo_url}' target='_blank' rel='noopener'><strong>{html.escape(r.name)}</strong></a></td>"
+            f"<td><a href='{html.escape(r.repo_url, quote=True)}' target='_blank' rel='noopener'><strong>{html.escape(r.name)}</strong></a></td>"
             f"<td>Plane {PLANE_BY_ID[r.plane].roman}</td>"
             f"<td><code>{html.escape(r.language)}</code></td>"
             f"<td><span class='b {cls}'>{html.escape(st)}</span></td>"
@@ -258,6 +367,4 @@ td.num{{font-family:var(--mono);white-space:nowrap}}code{{font-family:var(--mono
   </table></div>
 </section>
 </div></body></html>"""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(doc, encoding="utf-8")
-    return out_path
+    return _atomic_write_text(out_path, doc)

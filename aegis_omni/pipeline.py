@@ -2,19 +2,77 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 from aegis_omni.catalog import PLANE_BY_ID, REPO_BY_NAME
-from aegis_omni.ffi import OmniCoreFFI, get_core
+from aegis_omni.ffi import ErpResult, OmniCoreFFI, PolicyResult, get_core
 from aegis_omni.orchestrator import OmniOrchestrator
+
+_OPENSSL_PROBE_LOCK = threading.Lock()
+_OPENSSL_MLDSA_SUPPORT: bool | None = None
+_MLDSA65_SIG_BYTES = 3309  # NIST FIPS 204 Table 2 exact ML-DSA-65 signature size
+_MAX_USD_AMOUNT = ((1 << 64) - 1) // 100
+
+
+def _scrubbed_env() -> dict[str, str]:
+    """Minimal safe subprocess environment (strips LD_PRELOAD, OPENSSL_CONF, secrets)."""
+    allowed = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TERM")
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _is_valid_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _canon_proof_bytes(*fields: object) -> bytes:
+    return json.dumps(list(fields), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _openssl_supports_mldsa65() -> bool:
+    """Probe and cache whether system OpenSSL exposes NIST FIPS 204 ML-DSA-65."""
+    global _OPENSSL_MLDSA_SUPPORT
+    if _OPENSSL_MLDSA_SUPPORT is not None:
+        return _OPENSSL_MLDSA_SUPPORT
+    with _OPENSSL_PROBE_LOCK:
+        if _OPENSSL_MLDSA_SUPPORT is not None:
+            return _OPENSSL_MLDSA_SUPPORT
+        if not shutil.which("openssl"):
+            _OPENSSL_MLDSA_SUPPORT = False
+            return False
+        try:
+            chk = subprocess.run(
+                ["openssl", "list", "-signature-algorithms"],
+                env=_scrubbed_env(),
+                capture_output=True, text=True, timeout=5,
+            )
+            _OPENSSL_MLDSA_SUPPORT = (chk.returncode == 0 and "ML-DSA-65" in chk.stdout)
+        except (subprocess.SubprocessError, OSError):
+            _OPENSSL_MLDSA_SUPPORT = False
+        return _OPENSSL_MLDSA_SUPPORT
+
+
+def _secure_unlink(path: Path) -> None:
+    with contextlib.suppress(OSError):
+        if path.is_file():
+            size = path.stat().st_size
+            if size > 0:
+                with open(path, "r+b") as fh:
+                    fh.write(b"\x00" * size)
+                    fh.flush()
+            path.unlink()
 
 
 @dataclass
@@ -164,10 +222,9 @@ class ProofCarryingPipeline:
         """Sign the composite Merkle root live using system OpenSSL 3.5+/3.6.5 ML-DSA-65 if available."""
         if not shutil.which("openssl"):
             return "SHA3-256-HMAC (OpenSSL absent)", self.core.sha3_256_hex(digest_bytes), False
+        if not _openssl_supports_mldsa65():
+            return "SHA3-256 (OpenSSL < 3.5)", self.core.sha3_256_hex(digest_bytes), False
         try:
-            chk = subprocess.run(["openssl", "list", "-signature-algorithms"], capture_output=True, text=True, timeout=5)
-            if "ML-DSA-65" not in chk.stdout:
-                return "SHA3-256 (OpenSSL < 3.5)", self.core.sha3_256_hex(digest_bytes), False
             with tempfile.TemporaryDirectory(prefix="aegis_omni_pqc_") as td:
                 tdir = Path(td)
                 msg_f = tdir / "root.bin"
@@ -175,17 +232,27 @@ class ProofCarryingPipeline:
                 pk_f = tdir / "pk.pem"
                 sig_f = tdir / "root.sig"
                 msg_f.write_bytes(digest_bytes)
-                subprocess.run(["openssl", "genpkey", "-algorithm", "ML-DSA-65", "-out", str(sk_f)], check=True, capture_output=True, timeout=10)
-                subprocess.run(["openssl", "pkey", "-in", str(sk_f), "-pubout", "-out", str(pk_f)], check=True, capture_output=True, timeout=10)
-                subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(sk_f), "-rawin", "-in", str(msg_f), "-out", str(sig_f)], check=True, capture_output=True, timeout=10)
-                vr = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pk_f), "-rawin", "-in", str(msg_f), "-sigfile", str(sig_f)], capture_output=True, text=True, timeout=10)
-                sig_bytes = sig_f.read_bytes()
-                return (
-                    f"NIST FIPS 204 ML-DSA-65 ({len(sig_bytes)} B, OpenSSL Verified)",
-                    sig_bytes[:32].hex() + "...",
-                    vr.returncode == 0,
-                )
-        except Exception:
+                try:
+                    senv = _scrubbed_env()
+                    subprocess.run(["openssl", "genpkey", "-algorithm", "ML-DSA-65", "-out", str(sk_f)], env=senv, check=True, capture_output=True, timeout=10)
+                    os.chmod(sk_f, 0o600)
+                    subprocess.run(["openssl", "pkey", "-in", str(sk_f), "-pubout", "-out", str(pk_f)], env=senv, check=True, capture_output=True, timeout=10)
+                    subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(sk_f), "-rawin", "-in", str(msg_f), "-out", str(sig_f)], env=senv, check=True, capture_output=True, timeout=10)
+                    vr = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pk_f), "-rawin", "-in", str(msg_f), "-sigfile", str(sig_f)], env=senv, capture_output=True, text=True, timeout=10)
+                    sig_bytes = sig_f.read_bytes()
+                    verified = (
+                        vr.returncode == 0
+                        and "Signature Verified Successfully" in vr.stdout
+                        and len(sig_bytes) == _MLDSA65_SIG_BYTES
+                    )
+                    return (
+                        f"NIST FIPS 204 ML-DSA-65 ({len(sig_bytes)} B, OpenSSL {'Verified' if verified else 'Unverified'})",
+                        sig_bytes[:32].hex() + "...",
+                        verified,
+                    )
+                finally:
+                    _secure_unlink(sk_f)
+        except (subprocess.SubprocessError, OSError):
             return "SHA3-256-SEAL", self.core.sha3_256_hex(digest_bytes), False
 
     def execute(self, proposal: ActionProposal) -> PipelineVerdict:
@@ -210,12 +277,12 @@ class ProofCarryingPipeline:
                 if b:
                     p1_engines.append(rname)
         p1_ok = ha.score >= 80
-        p1_proof = self.core.sha3_256(f"P1|{ha.summary}|{p1_ok}".encode())
+        p1_proof = self.core.sha3_256(_canon_proof_bytes("P1", ha.summary, p1_ok))
         leaf_hashes.append(p1_proof)
         stages.append(PlaneStageVerdict(
             plane=1, roman="I", name="Silicon, Kernel & Runtime Containment",
             engines_used=p1_engines,
-            status="PASS" if p1_ok else "WARN",
+            status="PASS" if p1_ok else "BLOCKED",
             allowed=p1_ok,
             elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 2),
             headline=f"ELF64 {ha.score}/100 (PIE+NX+FullRELRO+0 RWX) | Kernel ASLR={ha.aslr_level}",
@@ -241,21 +308,28 @@ class ProofCarryingPipeline:
                     lr = subprocess.run(
                         [str(lam_bin), "scan", "-", "--chunk", "7"],
                         input=raw_payload.encode("utf-8"),
+                        env=_scrubbed_env(),
                         capture_output=True, timeout=5,
                     )
                     txt = lr.stdout.decode("utf-8", errors="replace").strip()
                     if txt.startswith("{"):
                         lobj = json.loads(txt)
-                        act = str(lobj.get("action", "ALLOW")).upper()
+                        act = str(lobj.get("action", "BLOCK")).upper()
                         p2_engines.append("laminar-cpp (C++20 live scan)")
                         p2_notes.append(
                             f"laminar-cpp 7B-chunk scan: action={act} | peak_entropy={lobj.get('peak_entropy_bits')} | "
                             f"chain={str(lobj.get('audit_chain_sha256', ''))[:16]}..."
                         )
-                        if act != "ALLOW":
+                        if act != "ALLOW" or lr.returncode != 0:
                             laminar_blocked = True
-                except Exception:
-                    pass
+                    elif lr.returncode != 0:
+                        laminar_blocked = True
+                        p2_engines.append("laminar-cpp (C++20 fail-closed)")
+                        p2_notes.append(f"laminar-cpp scan failed closed (exit={lr.returncode})")
+                except (subprocess.SubprocessError, OSError, json.JSONDecodeError, ValueError) as exc:
+                    laminar_blocked = True
+                    p2_engines.append("laminar-cpp (C++20 fail-closed)")
+                    p2_notes.append(f"laminar-cpp scan error (fail-closed): {exc}")
             if proposal.simulate_jvm_gadget:
                 _, bw_jar = self.orch.resolve_executable(REPO_BY_NAME["bytewarden-java"])
                 if bw_jar and bw_jar.is_file():
@@ -263,7 +337,7 @@ class ProofCarryingPipeline:
                     p2_notes.append("ByteWarden 0xACED wire firewall: blocked Java deserialization gadget stream")
 
         p2_blocked = air.blocked or laminar_blocked or proposal.simulate_jvm_gadget
-        p2_proof = self.core.sha3_256(f"P2|{p2_blocked}|{air.seal_hex}|{'|'.join(p2_notes)}".encode())
+        p2_proof = self.core.sha3_256(_canon_proof_bytes("P2", p2_blocked, air.seal_hex, p2_notes))
         leaf_hashes.append(p2_proof)
         stages.append(PlaneStageVerdict(
             plane=2, roman="II", name="Wire, Protocol, JVM & Supply-Chain Airlock",
@@ -280,30 +354,62 @@ class ProofCarryingPipeline:
         # PLANE III: Mechanized Formal Proofs, Capabilities & zk-STARKs
         # ------------------------------------------------------------------
         t0 = time.perf_counter()
-        pol = self.core.policy_eval(
-            session_tainted=proposal.session_tainted,
-            input_tainted=p2_blocked,
-            airlock_blocked=p2_blocked,
-            tier=proposal.tier,
-            hitl_signed=proposal.hitl_signed,
-            cost=proposal.amount_usd,
-            cum_spend=0,
-            spend_cap=proposal.spend_cap_usd,
-            delegated_cap_mask=0x0F,
-            required_cap_bit=(1 << min(proposal.tier, 3)),
-        )
+        tier_valid = _is_valid_int(proposal.tier) and 0 <= proposal.tier <= 3
+        amt_valid = _is_valid_int(proposal.amount_usd) and 0 <= proposal.amount_usd <= _MAX_USD_AMOUNT
+        cap_valid = _is_valid_int(proposal.spend_cap_usd) and 0 <= proposal.spend_cap_usd <= _MAX_USD_AMOUNT
+
+        if not tier_valid:
+            pol_proof = self.core.sha3_256_hex(
+                _canon_proof_bytes("OMNI-POL-INVALID-TIER", str(proposal.tier))
+            )
+            pol = PolicyResult(
+                allowed=False,
+                eff_taint=bool(proposal.session_tainted or p2_blocked),
+                new_spend=0,
+                violation_code=6,
+                reason=f"DENY [Invalid Risk Tier]: Risk tier {proposal.tier!r} outside verified ProofGate range [0..3]",
+                proof_hex=pol_proof,
+            )
+        elif not amt_valid or not cap_valid:
+            pol_proof = self.core.sha3_256_hex(
+                _canon_proof_bytes("OMNI-POL-INVALID-BUDGET", proposal.tier, str(proposal.amount_usd), str(proposal.spend_cap_usd))
+            )
+            pol = PolicyResult(
+                allowed=False,
+                eff_taint=bool(proposal.session_tainted or p2_blocked),
+                new_spend=0,
+                violation_code=2,
+                reason=f"DENY [Budget Invariant]: Invalid financial parameter (amount={proposal.amount_usd!r}, cap={proposal.spend_cap_usd!r})",
+                proof_hex=pol_proof,
+            )
+        else:
+            req_bit = 1 << proposal.tier
+            pol = self.core.policy_eval(
+                session_tainted=proposal.session_tainted,
+                input_tainted=p2_blocked,
+                airlock_blocked=p2_blocked,
+                tier=proposal.tier,
+                hitl_signed=proposal.hitl_signed,
+                cost=proposal.amount_usd,
+                cum_spend=0,
+                spend_cap=proposal.spend_cap_usd,
+                delegated_cap_mask=0x0F,
+                required_cap_bit=req_bit,
+            )
         p3_engines = ["proofgate-lean (PolicyVM Spec)"]
         p3_notes = [pol.reason, f"PolicyVM Proof Seal: {pol.proof_hex[:24]}..."]
         if proposal.deep_engine_exec:
             _, pg_bin = self.orch.resolve_executable(REPO_BY_NAME["proofgate-lean"])
             if pg_bin and pg_bin.is_file():
                 try:
-                    pr = subprocess.run([str(pg_bin), "compile"], capture_output=True, text=True, timeout=5)
+                    pr = subprocess.run([str(pg_bin), "compile"], env=_scrubbed_env(), capture_output=True, text=True, timeout=5)
                     if pr.returncode == 0:
                         p3_engines[0] = "proofgate-lean (Lean 4 compiled binary)"
                         p3_notes.append("Lean 4 PolicyVM bytecode verified: ∀ env, execVM env bytecode [] = some [isCompliant s a]")
-                except Exception:
-                    pass
+                    else:
+                        p3_notes.append(f"proofgate-lean compile exited {pr.returncode}; enforced via C11 PolicyVM mirror")
+                except (subprocess.SubprocessError, OSError) as exc:
+                    p3_notes.append(f"proofgate-lean invocation error ({exc}); enforced via C11 PolicyVM mirror")
             _, zk_bin = self.orch.resolve_executable(REPO_BY_NAME["zk-trajectory"])
             if zk_bin and zk_bin.is_file():
                 p3_engines.append("zk-trajectory (Rust Goldilocks zk-STARK)")
@@ -312,7 +418,7 @@ class ProofCarryingPipeline:
                     + ("SATISFIED (ready for FRI proof)" if pol.allowed else "UNSATISFIED (forged witness rejected)")
                 )
 
-        p3_proof = self.core.sha3_256(f"P3|{pol.allowed}|{pol.proof_hex}".encode())
+        p3_proof = self.core.sha3_256(_canon_proof_bytes("P3", pol.allowed, pol.proof_hex))
         leaf_hashes.append(p3_proof)
         stages.append(PlaneStageVerdict(
             plane=3, roman="III", name="Mechanized Formal Proofs, Capabilities & zk-STARKs",
@@ -349,18 +455,20 @@ class ProofCarryingPipeline:
             _, cerb_bin = self.orch.resolve_executable(REPO_BY_NAME["cerberus-pq"])
             if cerb_bin and cerb_bin.is_file():
                 try:
-                    cr = subprocess.run([str(cerb_bin), "openssl-interop"], capture_output=True, text=True, timeout=15)
+                    cr = subprocess.run([str(cerb_bin), "openssl-interop"], env=_scrubbed_env(), capture_output=True, text=True, timeout=15)
                     if cr.returncode == 0 and cr.stdout.strip():
                         p4_engines[0] = "cerberus-pq (live C11+AVX2 binary)"
                         p4_notes.append(f"Live cerberus-pq oracle: {cr.stdout.strip().splitlines()[-1]}")
-                except Exception:
-                    pass
+                    else:
+                        p4_notes.append(f"cerberus-pq openssl-interop exited {cr.returncode}")
+                except (subprocess.SubprocessError, OSError) as exc:
+                    p4_notes.append(f"cerberus-pq invocation error: {exc}")
             _, bf_bin = self.orch.resolve_executable(REPO_BY_NAME["blindgate-fhe"])
             if bf_bin and bf_bin.is_file():
                 p4_engines[1] = "blindgate-fhe (live Zig TFHE binary)"
                 p4_notes.append("BlindGate-FHE 30-PBS encrypted cloud policy gate active (0 plaintext bits in cloud RAM).")
 
-        p4_proof = self.core.sha3_256(f"P4|{p4_status}|{'|'.join(p4_notes)}".encode())
+        p4_proof = self.core.sha3_256(_canon_proof_bytes("P4", p4_status, p4_notes))
         leaf_hashes.append(p4_proof)
         stages.append(PlaneStageVerdict(
             plane=4, roman="IV", name="Post-Quantum Crypto, Blind FHE & 3-of-5 Threshold MPC",
@@ -381,13 +489,27 @@ class ProofCarryingPipeline:
         # PLANE V: Enterprise Core ERP & Mainframe Settlement
         # ------------------------------------------------------------------
         t0 = time.perf_counter()
-        erp = self.core.erp_verify(
-            iban=proposal.iban,
-            tcodes_csv=proposal.sap_tcodes,
-            payload=raw_payload,
-            amount_cents=proposal.amount_usd * 100,
-        )
-        p5_proof = self.core.sha3_256(f"P5|{erp.allowed}|{erp.frame_hmac_hex}".encode())
+        if not amt_valid:
+            mac_hex = self.core.hmac_sha256_hex(
+                b"AEGIS-OMNI-SAP-COBOL-SETTLEMENT-KEY-V1",
+                _canon_proof_bytes("AEGIS-WIRE-V2", "INVALID-AMOUNT", str(proposal.amount_usd), 0),
+            )
+            erp = ErpResult(
+                allowed=False,
+                iban_valid=False,
+                ebcdic_clean=True,
+                sod_clean=True,
+                reason=f"ERP BLOCK [Settlement Invariant]: Invalid wire amount ({proposal.amount_usd!r})",
+                frame_hmac_hex=mac_hex,
+            )
+        else:
+            erp = self.core.erp_verify(
+                iban=proposal.iban,
+                tcodes_csv=proposal.sap_tcodes,
+                payload=raw_payload,
+                amount_cents=proposal.amount_usd * 100,
+            )
+        p5_proof = self.core.sha3_256(_canon_proof_bytes("P5", erp.allowed, erp.frame_hmac_hex))
         leaf_hashes.append(p5_proof)
         stages.append(PlaneStageVerdict(
             plane=5, roman="V", name="Enterprise Core ERP & Mainframe Settlement",
@@ -407,8 +529,12 @@ class ProofCarryingPipeline:
         blocking_planes = [s.plane for s in stages if not s.allowed]
         overall_allowed = len(blocking_planes) == 0
         alerts: list[str] = []
+        if not p1_ok:
+            alerts.append("T1055 / ELF64-HARDENING (Host Silicon/Kernel Integrity Below Threshold)")
         if p2_blocked:
             alerts.append("AML.T0051 (Indirect Prompt Injection / Steganographic Smuggling)")
+        if proposal.simulate_jvm_gadget:
+            alerts.append("T1190 (JVM 0xACED Deserialization Gadget Stream Blocked)")
         if not pol.allowed:
             alerts.append("AML.T0048 / T1548 (Unauthorized Policy / Tier-3 Escalation)")
         if proposal.byzantine_custodian:
@@ -422,7 +548,7 @@ class ProofCarryingPipeline:
             if not alerts
             else "Correlated Enterprise Alerts:\n  - " + "\n  - ".join(alerts)
         )
-        p6_proof = self.core.sha3_256(f"P6|{overall_allowed}|{p6_detail}".encode())
+        p6_proof = self.core.sha3_256(_canon_proof_bytes("P6", overall_allowed, p6_detail))
         leaf_hashes.append(p6_proof)
         stages.append(PlaneStageVerdict(
             plane=6, roman="VI", name="Purple-Team Telemetry & Cryptographic Governance",

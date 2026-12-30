@@ -337,7 +337,9 @@ class MoscaQuantumChartWidget(QtWidgets.QWidget):
         self._z = 8   # Estimated CRQC horizon (years)
 
     def set_params(self, x: int, y: int, z: int) -> None:
-        self._x, self._y, self._z = x, y, z
+        self._x = max(0, int(x))
+        self._y = max(0, int(y))
+        self._z = max(0, int(z))
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802

@@ -338,9 +338,15 @@ def default_search_roots() -> list[Path]:
 
 
 def discover_repo_path(repo_name: str, extra_roots: list[Path] | None = None) -> Path | None:
+    if not repo_name or "/" in repo_name or "\\" in repo_name or repo_name in (".", "..") or "\x00" in repo_name:
+        return None
     roots = list(extra_roots or []) + default_search_roots()
     for root in roots:
-        cand = root / repo_name
-        if cand.is_dir():
-            return cand
+        try:
+            root_resolved = root.resolve()
+            cand = root / repo_name
+            if cand.is_dir() and cand.resolve().is_relative_to(root_resolved):
+                return cand
+        except OSError:
+            continue
     return None

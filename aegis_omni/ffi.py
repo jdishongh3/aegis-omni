@@ -4,9 +4,40 @@ from __future__ import annotations
 
 import ctypes
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+
+_UINT64_MAX = (1 << 64) - 1
+_UINT32_MAX = (1 << 32) - 1
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_CORE_LOCK = threading.Lock()
+
+
+def _as_bytes(data: bytes | bytearray | memoryview) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, (bytearray, memoryview)):
+        return bytes(data)
+    raise TypeError(f"Expected bytes-like object, got {type(data).__name__}")
+
+
+def _validate_uint(name: str, value: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if value < 0 or value > maximum:
+        raise ValueError(f"{name} out of range [0, {maximum}]: {value}")
+    return value
+
+
+def _validate_int32(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    if value < _INT32_MIN or value > _INT32_MAX:
+        raise ValueError(f"{name} out of int32 range [{_INT32_MIN}, {_INT32_MAX}]: {value}")
+    return value
 
 
 class _OmniAirlockC(ctypes.Structure):
@@ -122,12 +153,14 @@ def _project_root() -> Path:
 def _ensure_shared_library() -> Path:
     so_path = _project_root() / "native" / "omni-core" / "libaegis_omni.so"
     if not so_path.exists():
-        subprocess.run(
-            ["make", "-C", str(so_path.parent), "libaegis_omni.so"],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+        with _CORE_LOCK:
+            if not so_path.exists():
+                subprocess.run(
+                    ["make", "-C", str(so_path.parent), "libaegis_omni.so"],
+                    check=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
     return so_path
 
 
@@ -171,27 +204,49 @@ class OmniCoreFFI:
     def version(self) -> str:
         return self._lib.omni_core_version().decode("utf-8", errors="replace")
 
-    def sha3_256(self, data: bytes) -> bytes:
+    def sha3_256(self, data: bytes | bytearray | memoryview) -> bytes:
+        raw = _as_bytes(data)
         out = ctypes.create_string_buffer(32)
-        self._lib.omni_sha3_256(data, len(data), out)
+        self._lib.omni_sha3_256(raw, len(raw), out)
         return out.raw
 
-    def sha3_256_hex(self, data: bytes) -> str:
+    def sha3_256_hex(self, data: bytes | bytearray | memoryview) -> str:
         return self.sha3_256(data).hex()
 
-    def sha256(self, data: bytes) -> bytes:
+    def sha256(self, data: bytes | bytearray | memoryview) -> bytes:
+        raw = _as_bytes(data)
         out = ctypes.create_string_buffer(32)
-        self._lib.omni_sha256(data, len(data), out)
+        self._lib.omni_sha256(raw, len(raw), out)
         return out.raw
 
-    def hmac_sha256_hex(self, key: bytes, msg: bytes) -> str:
+    def hmac_sha256_hex(
+        self,
+        key: bytes | bytearray | memoryview,
+        msg: bytes | bytearray | memoryview,
+    ) -> str:
+        kraw = _as_bytes(key)
+        mraw = _as_bytes(msg)
         out = ctypes.create_string_buffer(32)
-        self._lib.omni_hmac_sha256(key, len(key), msg, len(msg), out)
+        self._lib.omni_hmac_sha256(kraw, len(kraw), mraw, len(mraw), out)
         return out.raw.hex()
 
+    def ct_equal(
+        self,
+        a: bytes | bytearray | memoryview,
+        b: bytes | bytearray | memoryview,
+    ) -> bool:
+        ab = _as_bytes(a)
+        bb = _as_bytes(b)
+        if len(ab) != len(bb):
+            return False
+        return bool(self._lib.omni_ct_equal(ab, bb, len(ab)))
+
     def merkle_root(self, leaf_hashes: Iterable[bytes]) -> bytes:
-        items = list(leaf_hashes)
-        raw = b"".join(h[:32].ljust(32, b"\x00") for h in items)
+        items = [_as_bytes(h) for h in leaf_hashes]
+        for idx, h in enumerate(items):
+            if len(h) != 32:
+                raise ValueError(f"Merkle leaf #{idx} must be exactly 32 bytes, got {len(h)}")
+        raw = b"".join(items)
         out = ctypes.create_string_buffer(32)
         ok = self._lib.omni_merkle_root(raw, len(items), out)
         if not ok:
@@ -199,12 +254,17 @@ class OmniCoreFFI:
         return out.raw
 
     def merkle_verify(self, leaf_hashes: Iterable[bytes], expected_root: bytes) -> bool:
-        items = list(leaf_hashes)
-        raw = b"".join(h[:32].ljust(32, b"\x00") for h in items)
-        return bool(self._lib.omni_merkle_verify_chain(raw, len(items), expected_root))
+        root_b = _as_bytes(expected_root)
+        if len(root_b) != 32:
+            return False
+        items = [_as_bytes(h) for h in leaf_hashes]
+        if any(len(h) != 32 for h in items):
+            return False
+        raw = b"".join(items)
+        return bool(self._lib.omni_merkle_verify_chain(raw, len(items), root_b))
 
-    def airlock_scan(self, data: bytes | str) -> AirlockResult:
-        raw = data.encode("utf-8") if isinstance(data, str) else data
+    def airlock_scan(self, data: bytes | bytearray | memoryview | str) -> AirlockResult:
+        raw = data.encode("utf-8") if isinstance(data, str) else _as_bytes(data)
         res = _OmniAirlockC()
         self._lib.omni_airlock_scan(raw, len(raw), ctypes.byref(res))
         return AirlockResult(
@@ -234,18 +294,24 @@ class OmniCoreFFI:
         delegated_cap_mask: int = 0xFF,
         required_cap_bit: int = 0x01,
     ) -> PolicyResult:
+        c_tier = _validate_int32("tier", tier)
+        c_cost = _validate_uint("cost", cost, _UINT64_MAX)
+        c_cum = _validate_uint("cum_spend", cum_spend, _UINT64_MAX)
+        c_cap = _validate_uint("spend_cap", spend_cap, _UINT64_MAX)
+        c_mask = _validate_uint("delegated_cap_mask", delegated_cap_mask, _UINT32_MAX)
+        c_req = _validate_uint("required_cap_bit", required_cap_bit, _UINT32_MAX)
         res = _OmniPolicyC()
         self._lib.omni_policy_eval(
-            int(session_tainted),
-            int(input_tainted),
-            int(airlock_blocked),
-            int(tier),
-            int(hitl_signed),
-            int(cost),
-            int(cum_spend),
-            int(spend_cap),
-            int(delegated_cap_mask),
-            int(required_cap_bit),
+            int(bool(session_tainted)),
+            int(bool(input_tainted)),
+            int(bool(airlock_blocked)),
+            c_tier,
+            int(bool(hitl_signed)),
+            c_cost,
+            c_cum,
+            c_cap,
+            c_mask,
+            c_req,
             ctypes.byref(res),
         )
         return PolicyResult(
@@ -262,17 +328,31 @@ class OmniCoreFFI:
         *,
         iban: str,
         tcodes_csv: str,
-        payload: bytes | str,
+        payload: bytes | bytearray | memoryview | str,
         amount_cents: int,
     ) -> ErpResult:
-        raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+        if not isinstance(iban, str) or not isinstance(tcodes_csv, str):
+            raise TypeError("iban and tcodes_csv must be strings")
+        c_amount = _validate_uint("amount_cents", amount_cents, _UINT64_MAX)
+        raw = payload.encode("utf-8") if isinstance(payload, str) else _as_bytes(payload)
+        if "\x00" in iban or "\x00" in tcodes_csv:
+            frame = f"AEGIS-WIRE|NUL-REJECTED|{c_amount}|0".encode("utf-8")
+            mac_hex = self.hmac_sha256_hex(b"AEGIS-OMNI-SAP-COBOL-SETTLEMENT-KEY-V1", frame)
+            return ErpResult(
+                allowed=False,
+                iban_valid="\x00" not in iban,
+                ebcdic_clean=False,
+                sod_clean="\x00" not in tcodes_csv,
+                reason="ERP BLOCK [NUL Byte Injection]: Embedded NUL byte rejected in IBAN or SAP T-Codes",
+                frame_hmac_hex=mac_hex,
+            )
         res = _OmniErpC()
         self._lib.omni_erp_verify(
             iban.encode("utf-8"),
             tcodes_csv.encode("utf-8"),
             raw,
             len(raw),
-            int(amount_cents),
+            c_amount,
             ctypes.byref(res),
         )
         return ErpResult(
@@ -285,7 +365,10 @@ class OmniCoreFFI:
         )
 
     def host_audit(self, elf_path: Path | str | None = None) -> HostAuditResult:
-        target = str(elf_path or self.so_path).encode("utf-8")
+        target_str = str(elf_path or self.so_path)
+        if "\x00" in target_str:
+            raise ValueError("elf_path must not contain embedded NUL bytes")
+        target = target_str.encode("utf-8")
         res = _OmniHostAuditC()
         self._lib.omni_host_audit(target, ctypes.byref(res))
         return HostAuditResult(
@@ -311,5 +394,7 @@ _SINGLETON: OmniCoreFFI | None = None
 def get_core() -> OmniCoreFFI:
     global _SINGLETON
     if _SINGLETON is None:
-        _SINGLETON = OmniCoreFFI()
+        with _CORE_LOCK:
+            if _SINGLETON is None:
+                _SINGLETON = OmniCoreFFI()
     return _SINGLETON
